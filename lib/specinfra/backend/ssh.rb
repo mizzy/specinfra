@@ -40,14 +40,31 @@ module Specinfra
       def build_command(cmd)
         cmd = super(cmd)
         if sudo?
-          cmd = "#{sudo} -p '#{prompt}' #{cmd}"
+          cmd = "#{sudo} -p 'Password: ' #{cmd}"
         end
         cmd
       end
 
       private
-      def prompt
-        'Password: '
+      # sudo.ws shows the prompt given by -p as is, but sudo-rs shows it as
+      # "[sudo: <prompt>] <message from PAM>". The message must be checked too,
+      # because sudo-rs adds the prefix to all hidden inputs PAM asks for, such as
+      # "New password: " or "Verification code: ".
+      def prompt_pattern
+        /^(?:Password: |\[sudo: Password: \] Password)/
+      end
+
+      # sudo-rs before 0.2.11 uses "sudo-rs: " as the prefix of its messages.
+      def retry_prompt_pattern
+        /^(?:Sorry, try again|sudo(?:-rs)?: Authentication failed, try again)/
+      end
+
+      # When pwfeedback is enabled (it is by default in sudo-rs), sudo writes "*"
+      # for each character of the password and erases them with backspaces (and
+      # "\e[0K" since sudo-rs 0.2.14). Remove them, but leave the newline that
+      # sudo always writes after the password.
+      def strip_password_feedback(data)
+        data.sub(/\A(?:[*\x08 ]|\e\[0K|\(no echo\))*(?=\r?\n)/, '')
       end
 
       def with_env
@@ -110,7 +127,7 @@ module Specinfra
         stderr_data = ''
         exit_status = nil
         exit_signal = nil
-        retry_prompt = /^Sorry, try again/
+        password_response = nil
 
         if get_config(:ssh).nil?
           set_config(:ssh, create_ssh)
@@ -126,10 +143,20 @@ module Specinfra
           channel.exec("#{command}") do |ch, success|
             abort "FAILED: couldn't execute command (ssh.channel.exec)" if !success
             channel.on_data do |ch, data|
-              if data.match retry_prompt
+              # The password feedback may be split into multiple chunks, so wait
+              # for the end of the line after sending the password.
+              if password_response
+                password_response += data
+                next unless password_response.include?("\n")
+                data = strip_password_feedback(password_response)
+                password_response = nil
+              end
+
+              if data.match retry_prompt_pattern
                 abort "Wrong sudo password! Please confirm your password on #{get_config(:host)}."
-              elsif data.match /^#{prompt}/
+              elsif data.match prompt_pattern
                 channel.send_data "#{get_config(:sudo_password)}\n"
+                password_response = ''
               # When pty is allocated and the name of the target host
               # cannot be resolved, this error is injected into stdout.
               # So exclude this error message.
@@ -162,6 +189,12 @@ module Specinfra
           end
         end
         ssh.loop
+
+        if password_response && !password_response.empty?
+          stdout_data += password_response
+          @stdout_handler.call(password_response) if @stdout_handler
+        end
+
         { :stdout => stdout_data, :stderr => stderr_data, :exit_status => exit_status, :exit_signal => exit_signal }
       end
 
